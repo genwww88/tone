@@ -1,0 +1,22 @@
+[package]
+name = "ton"
+version = "0.1.0"
+edition = "2021"
+description = "Тон — минималистичный файловый менеджер для Linux с палитрой из цвета обоев (Rust + egui/eframe)"
+license = "MIT"
+repository = "https://github.com/genwww88/tone"
+
+[dependencies]
+eframe = { version = "0.28.1", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }
+egui = "0.28.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 2
+lto = false
+strip = true
