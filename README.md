@@ -1,5 +1,7 @@
 # Tone
 
+[Репозиторий](https://github.com/genwww88/tone) · [Releases](https://github.com/genwww88/tone/releases)
+
 Файловый менеджер для Linux на Rust (egui/eframe). Одно окно, тёмный интерфейс; фон и цвета берутся из текущих обоев рабочего стола. Без WebView, браузера, Python и сети.
 
 ## Возможности
