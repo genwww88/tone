@@ -93,7 +93,7 @@ MIT (см. [LICENSE](LICENSE)). Шрифты Manrope и JetBrains Mono расп�
 
 ## Скриншоты
 
-![Tone — список файлов](docs/main.png)
+Главный экран — наверху страницы.
 
 | Properties | Disk Usage |
 |---|---|
