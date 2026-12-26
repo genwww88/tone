@@ -4,6 +4,8 @@
 
 Файловый менеджер для Linux на Rust (egui/eframe). Одно окно, тёмный интерфейс; фон и цвета берутся из текущих обоев рабочего стола. Без WebView, браузера, Python и сети.
 
+![Tone — список файлов](docs/main.png)
+
 ## Возможности
 
 - Левая панель `Places` в духе Dolphin: `Home`, `Desktop`, `Documents`, `Downloads`, `Pictures`, `Music`, `Videos`, `Root`. Скрывается и показывается в `Settings`, кнопкой панели в шапке или клавишей `F9`.
@@ -91,8 +93,12 @@ MIT (см. [LICENSE](LICENSE)). Шрифты Manrope и JetBrains Mono расп�
 
 ## Скриншоты
 
-- [docs/main.png](docs/main.png) — список файлов;
-- [docs/properties.png](docs/properties.png) — Properties → General;
-- [docs/disk_usage.png](docs/disk_usage.png) — встроенный Disk Usage;
-- [docs/tone.png](docs/tone.png) — окно Tone;
-- [docs/settings.png](docs/settings.png) — окно Settings.
+![Tone — список файлов](docs/main.png)
+
+| Properties | Disk Usage |
+|---|---|
+| ![Properties](docs/properties.png) | ![Disk Usage](docs/disk_usage.png) |
+
+| Tone | Settings |
+|---|---|
+| ![Tone](docs/tone.png) | ![Settings](docs/settings.png) |
