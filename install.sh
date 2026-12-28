@@ -30,6 +30,7 @@ Exec=$BIN %f
 Icon=ton
 Terminal=false
 Categories=System;FileTools;FileManager;Utility;
+MimeType=inode/directory;
 Keywords=files;manager;wallpaper;theme;tones;
 StartupNotify=true
 StartupWMClass=ton
@@ -39,3 +40,4 @@ chmod 644 "$DESKTOP_DIR/ton.desktop"
 update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
 echo "Готово: Tone добавлен в меню приложений, команда — ton."
+echo "Чтобы сделать Tone файловым менеджером и окном выбора файла по умолчанию: ./set-default.sh"

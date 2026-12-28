@@ -174,6 +174,7 @@ pub struct TonApp {
 
     scroll_reset: bool,
     scroll_to_selected: bool,
+    exit_after_picker: bool,
 }
 
 impl TonApp {
@@ -254,8 +255,14 @@ impl TonApp {
             wallpaper_refresh_pending: false,
             scroll_reset: false,
             scroll_to_selected: false,
+            exit_after_picker: false,
         };
         app.load_current();
+        if std::env::args().any(|a| a == "--pick-file" || a == "--portal-pick") {
+            let start = app.home.clone();
+            app.dialog = Some(Dialog::Picker(picker::PickerDialog::for_portal(start)));
+            app.dialog_focus = false;
+        }
 
         app
     }
@@ -792,33 +799,49 @@ impl TonApp {
         self.dialog_focus = false;
     }
 
-    fn picker_target(&self) -> Option<PathBuf> {
+    fn picker_purpose(&self) -> Option<picker::PickerPurpose> {
         match &self.dialog {
-            Some(Dialog::Picker(p)) => Some(p.target().to_path_buf()),
+            Some(Dialog::Picker(p)) => Some(p.purpose().clone()),
             _ => None,
         }
     }
 
     pub(super) fn cancel_picker(&mut self) {
-        let target = self.picker_target();
+        let purpose = self.picker_purpose();
         self.props_gen.fetch_add(1, Ordering::Relaxed);
         self.dialog = None;
-        if let Some(t) = target {
-            self.reopen_properties_for(&t);
+        match purpose {
+            Some(picker::PickerPurpose::IconFor(t)) => {
+                self.reopen_properties_for(&t);
+            }
+            Some(picker::PickerPurpose::Standalone) => {
+                self.exit_after_picker = true;
+            }
+            None => {}
         }
     }
 
     pub(super) fn finish_picker_pick(&mut self, ctx: &Context, picked: &Path) {
-        let target = self.picker_target();
+        let purpose = self.picker_purpose();
         self.props_gen.fetch_add(1, Ordering::Relaxed);
         self.dialog = None;
-        if let Some(t) = target {
-            let ok = self.apply_icon_file(ctx, &t, picked);
-            if self.reopen_properties_for(&t) && !ok {
-                if let Some(Dialog::Properties(p)) = &mut self.dialog {
-                    p.icon_error = "Cannot read this image as an icon".to_string();
+        match purpose {
+            Some(picker::PickerPurpose::IconFor(t)) => {
+                let ok = self.apply_icon_file(ctx, &t, picked);
+                if self.reopen_properties_for(&t) && !ok {
+                    if let Some(Dialog::Properties(p)) = &mut self.dialog {
+                        p.icon_error = "Cannot read this image as an icon".to_string();
+                    }
                 }
             }
+            Some(picker::PickerPurpose::Standalone) => {
+                use std::io::Write;
+                let mut out = std::io::stdout();
+                let _ = writeln!(out, "{}", picked.display());
+                let _ = out.flush();
+                self.exit_after_picker = true;
+            }
+            None => {}
         }
     }
 
@@ -1587,6 +1610,10 @@ impl eframe::App for TonApp {
         self.draw_dialog_layer(ctx, &theme);
         self.draw_toast(ctx, &theme);
 
+        if self.exit_after_picker {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         let wait = if self.toast.is_some() { 80 } else { 380 };
         ctx.request_repaint_after(Duration::from_millis(wait));
     }

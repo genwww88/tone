@@ -6,6 +6,7 @@ mod fs_ops;
 mod icons;
 mod mime;
 mod model;
+mod portal;
 mod scan;
 mod theme;
 mod wallpaper;
@@ -20,11 +21,22 @@ fn window_icon() -> Option<Arc<egui::IconData>> {
     Some(Arc::new(egui::IconData { rgba: img.into_raw(), width, height }))
 }
 
-fn main() -> Result<(), eframe::Error> {
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // D-Bus-бэкенд xdg-desktop-portal (запускается через D-Bus-активацию).
+    if args.iter().any(|a| a == "--portal-service") {
+        if let Err(e) = portal::run_service() {
+            eprintln!("Tone portal service: {}", e);
+            std::process::exit(1);
+        }
+        return;
+    }
+    let pick_only = args.iter().any(|a| a == "--pick-file" || a == "--portal-pick");
+
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Tone")
+        .with_title(if pick_only { "Open File" } else { "Tone" })
         .with_app_id("ton")
-        .with_inner_size([1360.0, 860.0])
+        .with_inner_size(if pick_only { [1180.0, 800.0] } else { [1360.0, 860.0] })
         .with_min_inner_size([1120.0, 700.0]);
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
@@ -37,5 +49,12 @@ fn main() -> Result<(), eframe::Error> {
         vsync: false,
         ..Default::default()
     };
-    eframe::run_native("Tone", options, Box::new(|cc| Ok(Box::new(app::TonApp::new(cc)))))
+    if let Err(e) = eframe::run_native(
+        if pick_only { "Open File" } else { "Tone" },
+        options,
+        Box::new(|cc| Ok(Box::new(app::TonApp::new(cc)))),
+    ) {
+        eprintln!("Tone: {}", e);
+        std::process::exit(1);
+    }
 }

@@ -56,6 +56,8 @@ struct PickerEntry {
 #[derive(Clone, Debug)]
 pub enum PickerPurpose {
     IconFor(PathBuf),
+    /// Автономное окно выбора файла (для xdg-desktop-portal).
+    Standalone,
 }
 
 pub enum PickerOutcome {
@@ -85,17 +87,26 @@ pub struct PickerDialog {
 
 impl PickerDialog {
     pub fn for_icon(start_dir: PathBuf, target: PathBuf) -> Self {
+        Self::create("Choose an Icon", PickerPurpose::IconFor(target), start_dir, vec![FileFilter::images(), FileFilter::all()], 0)
+    }
+
+    /// Обычное окно открытия файла: все файлы по умолчанию.
+    pub fn for_portal(start_dir: PathBuf) -> Self {
+        Self::create("Open File", PickerPurpose::Standalone, start_dir, vec![FileFilter::all(), FileFilter::images()], 0)
+    }
+
+    fn create(title: &str, purpose: PickerPurpose, start_dir: PathBuf, filters: Vec<FileFilter>, filter_idx: usize) -> Self {
         let canon = std::fs::canonicalize(&start_dir).unwrap_or(start_dir);
         let start = if canon.is_dir() { canon } else { dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")) };
         let mut p = PickerDialog {
-            title: "Choose an Icon".to_string(),
-            purpose: PickerPurpose::IconFor(target),
+            title: title.to_string(),
+            purpose,
             dir: start.clone(),
             entries: Vec::new(),
             selected: None,
             name_value: String::new(),
-            filters: vec![FileFilter::images(), FileFilter::all()],
-            filter_idx: 0,
+            filters,
+            filter_idx,
             filter_open: false,
             error: String::new(),
             history: vec![start],
@@ -110,9 +121,15 @@ impl PickerDialog {
         p
     }
 
-    pub fn target(&self) -> &Path {
+    pub fn purpose(&self) -> &PickerPurpose {
+        &self.purpose
+    }
+
+    #[cfg(test)]
+    pub fn icon_target(&self) -> Option<&Path> {
         match &self.purpose {
-            PickerPurpose::IconFor(target) => target,
+            PickerPurpose::IconFor(target) => Some(target),
+            PickerPurpose::Standalone => None,
         }
     }
 
@@ -861,7 +878,7 @@ mod tests {
         std::fs::write(dir.join("file.txt"), b"x").unwrap();
         let target = dir.join("file.txt");
         let mut p = PickerDialog::for_icon(dir.clone(), target);
-        assert_eq!(p.target(), dir.join("file.txt"));
+        assert_eq!(p.icon_target(), Some(dir.join("file.txt").as_path()));
         // По умолчанию фильтр Images: в списке только папки.
         assert_eq!(p.entries.len(), 1);
         assert!(p.entries[0].is_dir);
