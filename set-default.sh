@@ -61,6 +61,19 @@ org.freedesktop.impl.portal.FileChooser = ton
 CONF
 fi
 
+# Qt-приложения с KDE-темой (например, Telegram) по умолчанию используют свой
+# файловый диалог KDE и не обращаются к порталу. PLASMA_INTEGRATION_USE_PORTAL=1
+# переключает их на xdg-desktop-portal (а значит, на Tone).
+ENV_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/environment.d"
+mkdir -p "$ENV_DIR"
+cat > "$ENV_DIR/60-ton-portal.conf" <<'ENV'
+PLASMA_INTEGRATION_USE_PORTAL=1
+ENV
+systemctl --user set-environment PLASMA_INTEGRATION_USE_PORTAL=1 2>/dev/null || true
+if command -v dbus-update-activation-environment >/dev/null 2>&1; then
+  dbus-update-activation-environment --systemd PLASMA_INTEGRATION_USE_PORTAL=1 >/dev/null 2>&1 || true
+fi
+
 # systemd-сервис бэкенда: dbus-broker на Arch не всегда видит ~/.local/share/dbus-1/services,
 # поэтому дополнительно запускаем бэкенд как пользовательский сервис.
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -87,3 +100,4 @@ echo "Tone назначен по умолчанию:"
 echo "  файловый менеджер: $(xdg-mime query default inode/directory 2>/dev/null || echo '?')"
 echo "  FileChooser: ton ($CONF)"
 echo "  portal: $PORTAL_DIR/ton.portal"
+echo "  Qt/KDE (Telegram и др.): PLASMA_INTEGRATION_USE_PORTAL=1 (после перезахода в сессию; приложение нужно перезапустить)"

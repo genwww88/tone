@@ -47,7 +47,10 @@ cd tone
 - назначает `ton.desktop` обработчиком `inode/directory` (файловый менеджер по умолчанию);
 - регистрирует Tone как бэкенд `xdg-desktop-portal` для `org.freedesktop.impl.portal.FileChooser` (в `hyprland-portals.conf`, с резервной копией `.ton-backup`) и запускает `ton-portal.service`;
 - после этого другие приложения, использующие портал (GTK/Qt/Electron/zenity и т. п.), показывают встроенное окно выбора файла Tone: `OpenFile` (включая `multiple` и `directory`), `SaveFile` и `SaveFiles`, а также `filters`, `current_filter`, `current_folder`, `current_name`, `current_file`, `accept_label` и `choices`;
+- для Qt-приложений с темой KDE (например, Telegram при `QT_QPA_PLATFORMTHEME=kde`) включает `PLASMA_INTEGRATION_USE_PORTAL=1`: без неё KDE-тема открывает собственный файловый диалог в обход портала. Переменная прописывается в `~/.config/environment.d/60-ton-portal.conf` (начнёт действовать после перезахода в сессию) и в текущее окружение systemd; уже запущенные приложения нужно перезапустить;
 - режимы командной строки: `ton --pick-file` — автономное окно выбора файла (путь печатается в stdout), `ton --portal-service` — D-Bus-бэкенд портала.
+
+Если Qt-приложение (Telegram) всё ещё открывает свой диалог, проверьте, что оно запущено с `PLASMA_INTEGRATION_USE_PORTAL=1`: например, полностью закройте Telegram и запустите `PLASMA_INTEGRATION_USE_PORTAL=1 Telegram --` (или перезайдите в сессию, чтобы переменная из `environment.d` подхватилась лаунчером).
 
 Можно передать папку или файл аргументом: `ton ~/Downloads` (откроется папка с этим файлом). Переменные окружения: `TON_START_DIR`, `TON_WALLPAPER`, `TON_NO_OPEN=1` (не запускать системные приложения).
 
