@@ -257,8 +257,20 @@ impl TonApp {
             scroll_to_selected: false,
             exit_after_picker: false,
         };
+        // Кэшированный размытый фон и превью загружаем сразу, до первого кадра:
+        // иначе окно на секунду-две открывается с пустым тёмным фоном, пока
+        // фоновый поток декодирует обои.
+        if let Some(mut snap) = app.wallpaper.take() {
+            app.load_wallpaper_textures(&ctx, &mut snap);
+            app.wallpaper = Some(snap);
+        }
         app.load_current();
-        if std::env::args().any(|a| a == "--pick-file" || a == "--portal-pick") {
+        if let Some(req) = picker::startup_request() {
+            let dlg = picker::PickerDialog::for_request(req);
+            let _ = cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Title(dlg.window_title().to_string()));
+            app.dialog = Some(Dialog::Picker(dlg));
+            app.dialog_focus = false;
+        } else if std::env::args().any(|a| a == "--pick-file" || a == "--portal-pick") {
             let start = app.home.clone();
             app.dialog = Some(Dialog::Picker(picker::PickerDialog::for_portal(start)));
             app.dialog_focus = false;
@@ -814,30 +826,43 @@ impl TonApp {
             Some(picker::PickerPurpose::IconFor(t)) => {
                 self.reopen_properties_for(&t);
             }
-            Some(picker::PickerPurpose::Standalone) => {
+            Some(picker::PickerPurpose::Portal) => {
                 self.exit_after_picker = true;
             }
             None => {}
         }
     }
 
-    pub(super) fn finish_picker_pick(&mut self, ctx: &Context, picked: &Path) {
+    pub(super) fn finish_picker_pick(&mut self, ctx: &Context, result: &crate::chooser::PickerResult) {
         let purpose = self.picker_purpose();
         self.props_gen.fetch_add(1, Ordering::Relaxed);
         self.dialog = None;
         match purpose {
             Some(picker::PickerPurpose::IconFor(t)) => {
-                let ok = self.apply_icon_file(ctx, &t, picked);
+                let Some(picked) = result.paths.first().cloned() else {
+                    self.reopen_properties_for(&t);
+                    return;
+                };
+                let ok = self.apply_icon_file(ctx, &t, &picked);
                 if self.reopen_properties_for(&t) && !ok {
                     if let Some(Dialog::Properties(p)) = &mut self.dialog {
                         p.icon_error = "Cannot read this image as an icon".to_string();
                     }
                 }
             }
-            Some(picker::PickerPurpose::Standalone) => {
+            Some(picker::PickerPurpose::Portal) => {
                 use std::io::Write;
                 let mut out = std::io::stdout();
-                let _ = writeln!(out, "{}", picked.display());
+                // `ton --pick-file` печатает пути построчно; бэкенд портала
+                // получает полный JSON (пути, выбранный фильтр, choices).
+                let plain = std::env::args().any(|a| a == "--pick-file" || a == "--portal-pick");
+                if plain {
+                    for path in &result.paths {
+                        let _ = writeln!(out, "{}", path.display());
+                    }
+                } else if let Ok(text) = serde_json::to_string(result) {
+                    let _ = writeln!(out, "{}", text);
+                }
                 let _ = out.flush();
                 self.exit_after_picker = true;
             }
@@ -1214,7 +1239,19 @@ impl TonApp {
                 WallpaperMsg::Found(mut snap) => {
                     let old_tone = self.wallpaper.as_ref().map(|w| w.tone);
                     let was_checked = self.wallpaper_checked;
-                    self.load_wallpaper_textures(ctx, &mut snap);
+                    // Если снимок из кэша уже дал те же самые текстуры, не
+                    // перезагружаем их повторно после фонового анализа.
+                    let same_ready = self
+                        .wallpaper
+                        .as_ref()
+                        .map(|w| w.key == snap.key && self.wallpaper_tex.is_some() && self.wallpaper_backdrop.is_some())
+                        .unwrap_or(false);
+                    if same_ready {
+                        snap.thumb = None;
+                        snap.backdrop = None;
+                    } else {
+                        self.load_wallpaper_textures(ctx, &mut snap);
+                    }
                     let changed = old_tone
                         .map(|t| {
                             (t.accent_hue - snap.tone.accent_hue).abs() > 1.5

@@ -3,6 +3,7 @@
 // поле Name, фильтр File type и кнопки Open / Cancel.
 
 use super::paint::*;
+use crate::chooser::*;
 use crate::fs_ops;
 use crate::icons::{icon_for_place, paint_icon, Icon};
 use crate::model::*;
@@ -11,31 +12,6 @@ use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, CursorIcon, Id, Key
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::path::{Component, Path, PathBuf};
-
-#[derive(Clone, Debug)]
-struct FileFilter {
-    label: String,
-    exts: Vec<String>,
-}
-
-impl FileFilter {
-    fn images() -> Self {
-        FileFilter {
-            label: "Images".to_string(),
-            exts: ["png", "jpg", "jpeg", "jfif", "webp", "ico", "bmp", "gif"].iter().map(|s| s.to_string()).collect(),
-        }
-    }
-    fn all() -> Self {
-        FileFilter { label: "All Files".to_string(), exts: Vec::new() }
-    }
-    fn matches(&self, name: &str) -> bool {
-        if self.exts.is_empty() {
-            return true;
-        }
-        let ext = ext_of(name);
-        self.exts.iter().any(|e| e.eq_ignore_ascii_case(&ext))
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PickSort {
@@ -56,23 +32,27 @@ struct PickerEntry {
 #[derive(Clone, Debug)]
 pub enum PickerPurpose {
     IconFor(PathBuf),
-    /// Автономное окно выбора файла (для xdg-desktop-portal).
-    Standalone,
+    /// Автономное окно выбора файла (для xdg-desktop-portal и `ton --pick-file`).
+    Portal,
 }
 
 pub enum PickerOutcome {
     Cancel,
-    Picked(PathBuf),
+    Picked(PickerResult),
 }
 
 pub struct PickerDialog {
     title: String,
     purpose: PickerPurpose,
+    mode: PickerMode,
+    accept_label: String,
     dir: PathBuf,
     entries: Vec<PickerEntry>,
     selected: Option<PathBuf>,
+    /// Несколько выбранных файлов в режиме OpenFiles.
+    multi_selected: Vec<PathBuf>,
     name_value: String,
-    filters: Vec<FileFilter>,
+    filters: Vec<PickerFilter>,
     filter_idx: usize,
     filter_open: bool,
     error: String,
@@ -83,39 +63,135 @@ pub struct PickerDialog {
     scroll_to_selected: bool,
     list_error: Option<String>,
     devices: Vec<(String, PathBuf)>,
+    /// Имена файлов для SaveFiles (показываются в строке Files).
+    files: Vec<String>,
+    choices: Vec<PickerChoice>,
+    choice_values: Vec<String>,
+    /// Файл, для которого уже запрошено подтверждение перезаписи (SaveFile).
+    overwrite_pending: Option<PathBuf>,
+    /// На первом кадре SaveFile выделяем имя файла, чтобы сразу можно было печатать.
+    focus_name: bool,
+}
+
+/// Разобрать `--pick-request <json>` (используется бэкендом портала).
+pub fn startup_request() -> Option<PickerRequest> {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--pick-request") {
+        if let Some(raw) = args.get(pos + 1) {
+            return serde_json::from_str::<PickerRequest>(raw).ok();
+        }
+    }
+    None
+}
+
+fn default_accept(mode: PickerMode) -> &'static str {
+    match mode {
+        PickerMode::OpenFile | PickerMode::OpenFiles => "Open",
+        PickerMode::SaveFile | PickerMode::SaveFiles => "Save",
+        PickerMode::OpenFolder => "Select",
+    }
+}
+
+fn strip_mnemonic(label: &str) -> String {
+    // В portal accept_label подчёркивание обозначает мнемонику.
+    label.replace('_', "").trim().to_string()
 }
 
 impl PickerDialog {
     pub fn for_icon(start_dir: PathBuf, target: PathBuf) -> Self {
-        Self::create("Choose an Icon", PickerPurpose::IconFor(target), start_dir, vec![FileFilter::images(), FileFilter::all()], 0)
+        let req = PickerRequest {
+            mode: PickerMode::OpenFile,
+            title: "Choose an Icon".to_string(),
+            accept_label: "Open".to_string(),
+            start_dir: Some(start_dir),
+            name: String::new(),
+            filters: vec![PickerFilter::images(), PickerFilter::all()],
+            filter_index: 0,
+            files: Vec::new(),
+            choices: Vec::new(),
+        };
+        Self::build("Choose an Icon", PickerPurpose::IconFor(target), req)
     }
 
-    /// Обычное окно открытия файла: все файлы по умолчанию.
+    /// Обычное окно открытия файла для `ton --pick-file`.
     pub fn for_portal(start_dir: PathBuf) -> Self {
-        Self::create("Open File", PickerPurpose::Standalone, start_dir, vec![FileFilter::all(), FileFilter::images()], 0)
+        let mut req = PickerRequest::open_file();
+        req.start_dir = Some(start_dir);
+        Self::for_request(req)
     }
 
-    fn create(title: &str, purpose: PickerPurpose, start_dir: PathBuf, filters: Vec<FileFilter>, filter_idx: usize) -> Self {
-        let canon = std::fs::canonicalize(&start_dir).unwrap_or(start_dir);
-        let start = if canon.is_dir() { canon } else { dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")) };
+    /// Окно выбора файла по запросу xdg-desktop-portal.
+    pub fn for_request(req: PickerRequest) -> Self {
+        let title = if req.title.trim().is_empty() {
+            match req.mode {
+                PickerMode::SaveFile => "Save File".to_string(),
+                PickerMode::OpenFolder | PickerMode::SaveFiles => "Select Folder".to_string(),
+                _ => "Open File".to_string(),
+            }
+        } else {
+            req.title.clone()
+        };
+        Self::build(&title, PickerPurpose::Portal, req)
+    }
+
+    fn build(title: &str, purpose: PickerPurpose, req: PickerRequest) -> Self {
+        let start = req
+            .start_dir
+            .clone()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")));
+        let canon = std::fs::canonicalize(&start).unwrap_or(start);
+        let start_dir = if canon.is_dir() { canon } else { dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")) };
+        let filters = if req.filters.is_empty() {
+            vec![PickerFilter::all()]
+        } else {
+            req.filters.clone()
+        };
+        let filter_idx = req.filter_index.min(filters.len().saturating_sub(1));
+        let accept_label = if req.accept_label.trim().is_empty() {
+            default_accept(req.mode).to_string()
+        } else {
+            strip_mnemonic(&req.accept_label)
+        };
+        let mut selected = None;
+        let name_value = if matches!(req.mode, PickerMode::OpenFolder | PickerMode::SaveFiles) {
+            String::new()
+        } else {
+            req.name.clone()
+        };
+        if matches!(req.mode, PickerMode::SaveFile | PickerMode::OpenFile) && !name_value.is_empty() {
+            let p = start_dir.join(&name_value);
+            if p.is_file() {
+                selected = Some(p);
+            }
+        }
+        let choice_values: Vec<String> = req.choices.iter().map(|c| c.default_value()).collect();
         let mut p = PickerDialog {
             title: title.to_string(),
             purpose,
-            dir: start.clone(),
+            mode: req.mode,
+            accept_label,
+            dir: start_dir.clone(),
             entries: Vec::new(),
-            selected: None,
-            name_value: String::new(),
+            selected,
+            multi_selected: Vec::new(),
+            name_value,
             filters,
             filter_idx,
             filter_open: false,
             error: String::new(),
-            history: vec![start],
+            history: vec![start_dir],
             hist_pos: 0,
             sort: PickSort::Name,
             sort_asc: true,
             scroll_to_selected: false,
             list_error: None,
             devices: storage_devices(),
+            files: req.files,
+            choices: req.choices,
+            choice_values,
+            overwrite_pending: None,
+            focus_name: matches!(req.mode, PickerMode::SaveFile),
         };
         p.reload();
         p
@@ -125,22 +201,31 @@ impl PickerDialog {
         &self.purpose
     }
 
+    pub fn window_title(&self) -> &str {
+        &self.title
+    }
+
     #[cfg(test)]
     pub fn icon_target(&self) -> Option<&Path> {
         match &self.purpose {
             PickerPurpose::IconFor(target) => Some(target),
-            PickerPurpose::Standalone => None,
+            PickerPurpose::Portal => None,
         }
+    }
+
+    fn folder_only(&self) -> bool {
+        matches!(self.mode, PickerMode::OpenFolder | PickerMode::SaveFiles)
     }
 
     fn reload(&mut self) {
         let filter = self.filters[self.filter_idx].clone();
+        let show_files = !self.folder_only();
         match fs_ops::list_dir(&self.dir, false) {
             Ok(list) => {
                 let mut entries: Vec<PickerEntry> = list
                     .items
                     .into_iter()
-                    .filter(|it| it.is_dir || filter.matches(&it.name))
+                    .filter(|it| it.is_dir || (show_files && filter.matches(&it.name)))
                     .map(|it| PickerEntry { name: it.name, path: it.path, is_dir: it.is_dir, size: it.size, mtime: it.mtime })
                     .collect();
                 self.sort_entries(&mut entries);
@@ -155,9 +240,13 @@ impl PickerDialog {
         if let Some(sel) = &self.selected {
             if !self.entries.iter().any(|e| &e.path == sel) {
                 self.selected = None;
-                self.name_value.clear();
+                if !matches!(self.mode, PickerMode::SaveFile) {
+                    self.name_value.clear();
+                }
             }
         }
+        let entries_paths: HashSet<PathBuf> = self.entries.iter().map(|e| e.path.clone()).collect();
+        self.multi_selected.retain(|p| entries_paths.contains(p));
     }
 
     fn sort_entries(&self, entries: &mut [PickerEntry]) {
@@ -198,10 +287,14 @@ impl PickerDialog {
         }
         self.dir = canon;
         self.selected = None;
-        self.name_value.clear();
+        self.multi_selected.clear();
+        if !matches!(self.mode, PickerMode::SaveFile) {
+            self.name_value.clear();
+        }
         self.error.clear();
         self.filter_open = false;
         self.scroll_to_selected = false;
+        self.overwrite_pending = None;
         self.reload();
     }
 
@@ -213,9 +306,13 @@ impl PickerDialog {
         self.hist_pos = pos as usize;
         self.dir = self.history[self.hist_pos].clone();
         self.selected = None;
-        self.name_value.clear();
+        self.multi_selected.clear();
+        if !matches!(self.mode, PickerMode::SaveFile) {
+            self.name_value.clear();
+        }
         self.error.clear();
         self.filter_open = false;
+        self.overwrite_pending = None;
         self.reload();
     }
 
@@ -229,7 +326,11 @@ impl PickerDialog {
     fn select_entry(&mut self, idx: usize) {
         if let Some(e) = self.entries.get(idx) {
             self.selected = Some(e.path.clone());
-            self.name_value = e.name.clone();
+            if !matches!(self.mode, PickerMode::OpenFolder | PickerMode::SaveFiles) {
+                self.name_value = e.name.clone();
+            }
+            self.multi_selected.clear();
+            self.overwrite_pending = None;
             self.error.clear();
         }
     }
@@ -241,6 +342,19 @@ impl PickerDialog {
 
     fn visible_entries(&self) -> Vec<PickerEntry> {
         self.entries.clone()
+    }
+
+    fn result(&self, paths: Vec<PathBuf>) -> PickerResult {
+        PickerResult {
+            paths,
+            filter_index: self.filter_idx,
+            choices: self
+                .choices
+                .iter()
+                .zip(self.choice_values.iter())
+                .map(|(c, v)| (c.id.clone(), v.clone()))
+                .collect(),
+        }
     }
 }
 
@@ -276,6 +390,144 @@ fn resolve_target(p: &PickerDialog) -> Result<Resolution, String> {
                 Err(format!("File not found: {}", raw))
             }
         }
+    }
+}
+
+/// Разрешить имя для SaveFile: конечный файл может ещё не существовать,
+/// но родительская папка должна быть на месте.
+fn resolve_save_target(p: &PickerDialog) -> Result<Resolution, String> {
+    let raw = p.name_value.trim();
+    if raw.is_empty() {
+        return Err("Type a file name".to_string());
+    }
+    let expanded = if raw == "~" {
+        dirs::home_dir().unwrap_or_else(|| p.dir.clone())
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        dirs::home_dir().unwrap_or_else(|| p.dir.clone()).join(rest)
+    } else if raw.starts_with('/') {
+        PathBuf::from(raw)
+    } else {
+        p.dir.join(raw)
+    };
+    if expanded.is_dir() {
+        let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+        return Ok(Resolution::Dir(canon));
+    }
+    if raw.ends_with('/') {
+        return Err(format!("Folder not found: {}", raw));
+    }
+    let Some(file_name) = expanded.file_name().map(|s| s.to_os_string()) else {
+        return Err("Type a file name".to_string());
+    };
+    let Some(parent) = expanded.parent() else {
+        return Err("Invalid path".to_string());
+    };
+    if !parent.is_dir() {
+        return Err(format!("Folder not found: {}", parent.display()));
+    }
+    let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    let target = parent.join(file_name);
+    if target.is_dir() {
+        Ok(Resolution::Dir(target))
+    } else {
+        Ok(Resolution::File(target))
+    }
+}
+
+/// Нажатие Open/Save/Select или Enter. Возвращает результат, если выбор завершён.
+fn try_accept(p: &mut PickerDialog) -> Option<PickerResult> {
+    match p.mode {
+        PickerMode::OpenFolder => {
+            let raw = p.name_value.trim();
+            if !raw.is_empty() {
+                match resolve_target(p) {
+                    Ok(Resolution::Dir(dir)) => return Some(p.result(vec![dir])),
+                    Ok(Resolution::File(_)) => {
+                        p.error = "Select a folder, not a file".to_string();
+                        return None;
+                    }
+                    Err(e) => {
+                        p.error = e;
+                        return None;
+                    }
+                }
+            }
+            let dir = p
+                .selected
+                .as_ref()
+                .filter(|sel| sel.is_dir())
+                .cloned()
+                .unwrap_or_else(|| p.dir.clone());
+            Some(p.result(vec![dir]))
+        }
+        PickerMode::SaveFiles => {
+            let dir = p
+                .selected
+                .as_ref()
+                .filter(|sel| sel.is_dir())
+                .cloned()
+                .unwrap_or_else(|| p.dir.clone());
+            Some(p.result(vec![dir]))
+        }
+        PickerMode::SaveFile => match resolve_save_target(p) {
+            Ok(Resolution::Dir(dir)) => {
+                p.navigate(dir, true);
+                None
+            }
+            Ok(Resolution::File(path)) => {
+                if path.is_file() {
+                    if p.overwrite_pending.as_ref() == Some(&path) {
+                        Some(p.result(vec![path]))
+                    } else {
+                        let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                        p.error = format!("{} already exists — press Replace", name);
+                        p.overwrite_pending = Some(path);
+                        None
+                    }
+                } else {
+                    Some(p.result(vec![path]))
+                }
+            }
+            Err(e) => {
+                p.error = e;
+                None
+            }
+        },
+        PickerMode::OpenFiles => {
+            if !p.multi_selected.is_empty() {
+                let chosen: Vec<PathBuf> = p
+                    .entries
+                    .iter()
+                    .filter(|e| !e.is_dir && p.multi_selected.contains(&e.path))
+                    .map(|e| e.path.clone())
+                    .collect();
+                if !chosen.is_empty() {
+                    return Some(p.result(chosen));
+                }
+            }
+            match resolve_target(p) {
+                Ok(Resolution::File(file)) => Some(p.result(vec![file])),
+                Ok(Resolution::Dir(dir)) => {
+                    p.navigate(dir, true);
+                    None
+                }
+                Err(e) => {
+                    p.error = e;
+                    None
+                }
+            }
+        }
+        _ => match resolve_target(p) {
+            Ok(Resolution::File(file)) => Some(p.result(vec![file])),
+            Ok(Resolution::Dir(dir)) => {
+                p.navigate(dir, true);
+                None
+            }
+            Err(e) => {
+                p.error = e;
+                None
+            }
+        },
     }
 }
 
@@ -593,8 +845,10 @@ pub(super) fn draw_picker(
         }
     }
 
-    // Панель списка файлов.
-    let panel = Rect::from_min_max(pos2(cx, tb_top + 34.0), pos2(cr, bottom - 100.0));
+    // Панель списка файлов (если у портала есть choices — оставляем под них место).
+    let choice_rows = p.choices.len().min(4);
+    let choices_h = if choice_rows > 0 { 8.0 + choice_rows as f32 * 30.0 } else { 0.0 };
+    let panel = Rect::from_min_max(pos2(cx, tb_top + 34.0), pos2(cr, bottom - 100.0 - choices_h));
     painter.rect_filled(panel, 4.0, t.dialog_card);
     painter.rect_stroke(panel.shrink(0.5), 4.0, Stroke::new(1.0_f32, t.dialog_line));
     let date_right = panel.right() - 12.0;
@@ -665,6 +919,10 @@ pub(super) fn draw_picker(
     let rows_rect = Rect::from_min_max(pos2(panel.left() + 1.0, panel.top() + 28.0), pos2(panel.right() - 1.0, panel.bottom() - 1.0));
     let entries = p.visible_entries();
     let mut pending_open: Option<(bool, PathBuf)> = None;
+    let multi_mode = p.mode == PickerMode::OpenFiles;
+    // В режиме OpenFiles повторный клик по уже выбранному файлу снимает выбор;
+    // двойной клик открывает именно этот файл.
+    let mut row_action: Option<(usize, bool, bool)> = None;
     ui.allocate_ui_at_rect(rows_rect, |ui| {
         ui.set_clip_rect(rows_rect);
         let area = egui::ScrollArea::vertical()
@@ -680,7 +938,13 @@ pub(super) fn draw_picker(
             }
             if entries.is_empty() {
                 let (r, _) = ui.allocate_exact_size(vec2(full_w, 90.0), Sense::hover());
-                let msg = if p.filters[p.filter_idx].exts.is_empty() { "Empty folder" } else { "No matching files" };
+                let msg = if p.folder_only() {
+                    "No folders"
+                } else if p.filters[p.filter_idx].rules.is_empty() {
+                    "Empty folder"
+                } else {
+                    "No matching files"
+                };
                 txt(ui.painter(), r.center(), Align2::CENTER_CENTER, msg, font_regular(12.0), t.muted);
                 return;
             }
@@ -690,15 +954,16 @@ pub(super) fn draw_picker(
                 let resp = ui
                     .interact(r, ui.id().with(("ton_pick_row", &e.path)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
-                if resp.clicked() {
-                    p.selected = Some(e.path.clone());
-                    p.name_value = e.name.clone();
-                    p.error.clear();
-                    if resp.double_clicked() {
-                        pending_open = Some((e.is_dir, e.path.clone()));
-                    }
+                let clicked = resp.clicked() || resp.double_clicked();
+                let double = resp.double_clicked();
+                if clicked {
+                    row_action = Some((i, double, resp.clicked()));
                 }
-                let selected = p.selected.as_ref() == Some(&e.path);
+                let selected = if multi_mode && !e.is_dir {
+                    p.multi_selected.contains(&e.path) || (clicked && double)
+                } else {
+                    p.selected.as_ref() == Some(&e.path)
+                };
                 let pnt = ui.painter_at(r);
                 if selected {
                     pnt.rect_filled(r, 3.0, t.selected);
@@ -724,70 +989,180 @@ pub(super) fn draw_picker(
             }
         });
     });
+    if let Some((idx, double, single_click)) = row_action {
+        if let Some(e) = entries.get(idx).cloned() {
+            p.error.clear();
+            p.overwrite_pending = None;
+            if multi_mode && !e.is_dir {
+                if double {
+                    pending_open = Some((false, e.path.clone()));
+                } else if single_click {
+                    if let Some(pos) = p.multi_selected.iter().position(|x| x == &e.path) {
+                        p.multi_selected.remove(pos);
+                    } else {
+                        p.multi_selected.push(e.path.clone());
+                    }
+                }
+                p.selected = Some(e.path.clone());
+                p.name_value = e.name.clone();
+            } else {
+                p.multi_selected.clear();
+                p.selected = Some(e.path.clone());
+                if !p.folder_only() {
+                    p.name_value = e.name.clone();
+                }
+                if double {
+                    pending_open = Some((e.is_dir, e.path.clone()));
+                }
+            }
+        }
+    }
     p.scroll_to_selected = false;
     if let Some((is_dir, path)) = pending_open {
         if is_dir {
             p.navigate(path, true);
+        } else if p.mode == PickerMode::SaveFile {
+            // В диалоге сохранения двойной клик по существующему файлу
+            // подставляет имя, но не перезаписывает его без подтверждения.
+            if let Some(e) = p.entries.iter().find(|e| e.path == path) {
+                p.name_value = e.name.clone();
+            }
+            p.selected = Some(path);
         } else {
-            return Some(PickerOutcome::Picked(path));
+            return Some(PickerOutcome::Picked(p.result(vec![path])));
         }
     }
 
-    // Поле Name.
+    // Дополнительные choices из портала: чекбоксы или ряд кнопок-вариантов.
+    if choice_rows > 0 {
+        let mut c_y = bottom - 100.0 - choices_h + 8.0;
+        for ci in 0..choice_rows {
+            let cy = c_y + 13.0;
+            let choice = p.choices[ci].clone();
+            if choice.options.is_empty() {
+                let cb_r = Rect::from_center_size(pos2(cx + 11.0, cy), vec2(24.0, 24.0));
+                let mut toggled = checkbox(ui, painter, t, cb_r, ("ton_picker_choice_cb", ci), p.choice_values[ci] == "true");
+                let lbl = ellipsize(painter, &choice.label, &font_medium(12.2), (cr - (cx + 28.0)).max(60.0));
+                let tw = text_w(painter, &lbl, &font_medium(12.2));
+                let lr = Rect::from_min_size(pos2(cx + 28.0, cy - 13.0), vec2(tw + 8.0, 26.0));
+                let lresp = ui.interact(lr, ui.id().with(("ton_picker_choice_lbl", ci)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                txt(painter, pos2(cx + 30.0, cy), Align2::LEFT_CENTER, &lbl, font_medium(12.2), t.text);
+                if lresp.clicked() {
+                    toggled = true;
+                }
+                if toggled {
+                    p.choice_values[ci] = if p.choice_values[ci] == "true" { "false".to_string() } else { "true".to_string() };
+                }
+            } else {
+                let lbl = ellipsize(painter, &choice.label, &font_medium(12.2), 112.0);
+                txt(painter, pos2(cx, cy), Align2::LEFT_CENTER, &lbl, font_medium(12.2), t.muted);
+                let mut ox = cx + 124.0;
+                let mut picked_opt: Option<String> = None;
+                for (oid, olabel) in &choice.options {
+                    let ow = (text_w(painter, olabel, &font_semibold(11.6)) + 24.0).max(52.0);
+                    if ox + ow > cr {
+                        break;
+                    }
+                    let selected = p.choice_values[ci] == *oid;
+                    let r = Rect::from_min_size(pos2(ox, cy - 12.0), vec2(ow, 24.0));
+                    let kind = if selected { BtnKind::Accent } else { BtnKind::Secondary };
+                    if button(ui, painter, t, r, ("ton_picker_choice_opt", ci, oid), olabel, None, kind, true) {
+                        picked_opt = Some(oid.clone());
+                    }
+                    ox += ow + 6.0;
+                }
+                if let Some(oid) = picked_opt {
+                    p.choice_values[ci] = oid;
+                }
+            }
+            c_y += 30.0;
+        }
+    }
+
+    // Поле Name (в SaveFiles вместо него — имена сохраняемых файлов).
     let name_y = bottom - 84.0;
     let name_x0 = cx + 68.0;
-    txt(painter, pos2(cx, name_y + 15.0), Align2::LEFT_CENTER, "Name:", font_medium(11.5), t.muted);
     let name_rect = Rect::from_min_size(pos2(name_x0, name_y), vec2((cr - name_x0).max(120.0), 30.0));
     let has_error = !p.error.is_empty();
-    painter.rect_filled(name_rect, 4.0, t.input_bg);
     let mut name_focused = false;
-    if filter_was_open {
-        let shown = ellipsize(painter, &p.name_value, &font_medium(12.5), name_rect.width() - 20.0);
-        txt(painter, pos2(name_rect.left() + 10.0, name_rect.center().y), Align2::LEFT_CENTER, &shown, font_medium(12.5), t.text);
+    if p.mode == PickerMode::SaveFiles {
+        txt(painter, pos2(cx, name_y + 15.0), Align2::LEFT_CENTER, "Files:", font_medium(11.5), t.muted);
+        painter.rect_filled(name_rect, 4.0, t.input_bg);
+        let summary = if p.files.is_empty() { "No files".to_string() } else { p.files.join(", ") };
+        let shown = ellipsize(painter, &summary, &font_medium(12.5), name_rect.width() - 20.0);
+        txt(painter, pos2(name_rect.left() + 10.0, name_rect.center().y), Align2::LEFT_CENTER, &shown, font_medium(12.5), if p.files.is_empty() { t.muted } else { t.text });
+        painter.rect_stroke(name_rect, 4.0, Stroke::new(1.0_f32, t.input_stroke));
     } else {
-        let before = p.name_value.clone();
-        let name_resp = text_edit_at(ui, name_rect.shrink2(vec2(10.0, 8.0)), "ton_picker_name", &mut p.name_value, font_medium(12.5), t.text, "", t.faint, false);
-        if p.name_value != before {
-            p.error.clear();
+        txt(painter, pos2(cx, name_y + 15.0), Align2::LEFT_CENTER, "Name:", font_medium(11.5), t.muted);
+        painter.rect_filled(name_rect, 4.0, t.input_bg);
+        if filter_was_open {
+            let shown = ellipsize(painter, &p.name_value, &font_medium(12.5), name_rect.width() - 20.0);
+            txt(painter, pos2(name_rect.left() + 10.0, name_rect.center().y), Align2::LEFT_CENTER, &shown, font_medium(12.5), t.text);
+        } else {
+            let before = p.name_value.clone();
+            let focus_now = p.focus_name;
+            let name_resp = text_edit_at(ui, name_rect.shrink2(vec2(10.0, 8.0)), "ton_picker_name", &mut p.name_value, font_medium(12.5), t.text, "", t.faint, focus_now);
+            if p.name_value != before {
+                p.error.clear();
+                p.overwrite_pending = None;
+                if p.mode == PickerMode::OpenFiles {
+                    p.multi_selected.clear();
+                }
+            }
+            name_focused = name_resp.has_focus();
         }
-        name_focused = name_resp.has_focus();
+        p.focus_name = false;
+        let nborder = if has_error {
+            t.danger
+        } else if name_focused {
+            with_alpha(t.accent, 0.9)
+        } else {
+            t.input_stroke
+        };
+        painter.rect_stroke(name_rect, 4.0, Stroke::new(if name_focused { 1.5_f32 } else { 1.0_f32 }, nborder));
     }
-    let nborder = if has_error {
-        t.danger
-    } else if name_focused {
-        with_alpha(t.accent, 0.9)
-    } else {
-        t.input_stroke
-    };
-    painter.rect_stroke(name_rect, 4.0, Stroke::new(if name_focused { 1.5_f32 } else { 1.0_f32 }, nborder));
 
     // Строка File type и кнопки.
     let act_y = bottom - 44.0;
     let act_cy = act_y + 15.0;
-    txt(painter, pos2(cx, act_cy), Align2::LEFT_CENTER, "File type:", font_medium(11.5), t.muted);
+    let show_files = !p.folder_only();
     let dd_rect = Rect::from_min_size(pos2(cx + 68.0, act_y + 1.0), vec2(176.0, 28.0));
     let was_open = p.filter_open;
-    let dd_resp = ui.interact(dd_rect, Id::new("ton_picker_filter_btn"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-    painter.rect_filled(dd_rect, 4.0, if dd_resp.hovered() || p.filter_open { t.button_hover } else { t.button_bg });
-    painter.rect_stroke(dd_rect, 4.0, Stroke::new(1.0_f32, t.button_stroke));
-    let ftext = ellipsize(painter, &p.filters[p.filter_idx].label, &font_medium(12.0), dd_rect.width() - 30.0);
-    txt(painter, pos2(dd_rect.left() + 10.0, dd_rect.center().y), Align2::LEFT_CENTER, &ftext, font_medium(12.0), t.text);
-    paint_icon(painter, Icon::ChevronDown, Rect::from_center_size(pos2(dd_rect.right() - 14.0, dd_rect.center().y), vec2(10.0, 10.0)), t.muted, 1.6);
-    if dd_resp.clicked() {
-        p.filter_open = !p.filter_open;
+    if show_files {
+        txt(painter, pos2(cx, act_cy), Align2::LEFT_CENTER, "File type:", font_medium(11.5), t.muted);
+        let dd_resp = ui.interact(dd_rect, Id::new("ton_picker_filter_btn"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        painter.rect_filled(dd_rect, 4.0, if dd_resp.hovered() || p.filter_open { t.button_hover } else { t.button_bg });
+        painter.rect_stroke(dd_rect, 4.0, Stroke::new(1.0_f32, t.button_stroke));
+        let ftext = ellipsize(painter, &p.filters[p.filter_idx].label, &font_medium(12.0), dd_rect.width() - 30.0);
+        txt(painter, pos2(dd_rect.left() + 10.0, dd_rect.center().y), Align2::LEFT_CENTER, &ftext, font_medium(12.0), t.text);
+        paint_icon(painter, Icon::ChevronDown, Rect::from_center_size(pos2(dd_rect.right() - 14.0, dd_rect.center().y), vec2(10.0, 10.0)), t.muted, 1.6);
+        if dd_resp.clicked() {
+            p.filter_open = !p.filter_open;
+        }
+    } else if p.filter_open {
+        p.filter_open = false;
     }
 
-    let btn_w = 84.0;
     let btn_h = 28.0;
-    let cancel_r = Rect::from_min_size(pos2(cr - btn_w, act_cy - btn_h / 2.0), vec2(btn_w, btn_h));
+    let mut label = p.accept_label.clone();
+    if p.mode == PickerMode::SaveFile && p.overwrite_pending.is_some() {
+        label = "Replace".to_string();
+    }
+    let btn_w = (text_w(painter, &label, &font_semibold(13.0)) + 34.0).max(84.0);
+    let cancel_r = Rect::from_min_size(pos2(cr - 84.0, act_cy - btn_h / 2.0), vec2(84.0, btn_h));
     let open_r = Rect::from_min_size(pos2(cancel_r.left() - 8.0 - btn_w, act_cy - btn_h / 2.0), vec2(btn_w, btn_h));
-    let can_open = !p.name_value.trim().is_empty();
-    let open_clicked = button(ui, painter, t, open_r, "ton_picker_open", "Open", None, if can_open { BtnKind::Accent } else { BtnKind::Secondary }, can_open);
+    let can_open = match p.mode {
+        PickerMode::SaveFile => !p.name_value.trim().is_empty(),
+        PickerMode::OpenFiles => !p.multi_selected.is_empty() || !p.name_value.trim().is_empty(),
+        PickerMode::OpenFolder | PickerMode::SaveFiles => true,
+        PickerMode::OpenFile => !p.name_value.trim().is_empty(),
+    };
+    let open_clicked = button(ui, painter, t, open_r, "ton_picker_open", &label, None, if can_open { BtnKind::Accent } else { BtnKind::Secondary }, can_open);
     let cancel_clicked = button(ui, painter, t, cancel_r, "ton_picker_cancel", "Cancel", None, BtnKind::Secondary, true);
 
-    // Ошибка между фильтром и кнопками.
+    // Ошибка/подсказка между фильтром и кнопками.
     if !p.error.is_empty() {
-        let ex = dd_rect.right() + 12.0;
+        let ex = if show_files { dd_rect.right() + 12.0 } else { cx + 68.0 };
         let maxw = open_r.left() - 10.0 - ex;
         if maxw > 24.0 {
             let err = ellipsize(painter, &p.error, &font_medium(11.0), maxw);
@@ -796,7 +1171,7 @@ pub(super) fn draw_picker(
     }
 
     // Выпадающий список File type (поверх остального).
-    if p.filter_open {
+    if p.filter_open && show_files {
         let n = p.filters.len() as f32;
         let oh = 26.0;
         let popup_h = n * oh + 8.0;
@@ -821,8 +1196,12 @@ pub(super) fn draw_picker(
             if i != p.filter_idx {
                 p.filter_idx = i;
                 p.selected = None;
-                p.name_value.clear();
+                p.multi_selected.clear();
+                if p.mode != PickerMode::SaveFile {
+                    p.name_value.clear();
+                }
                 p.error.clear();
+                p.overwrite_pending = None;
                 p.reload();
             }
             p.filter_open = false;
@@ -840,14 +1219,8 @@ pub(super) fn draw_picker(
         return Some(PickerOutcome::Cancel);
     }
     if enter || open_clicked {
-        match resolve_target(p) {
-            Ok(Resolution::Dir(dir)) => {
-                p.navigate(dir, true);
-            }
-            Ok(Resolution::File(file)) => return Some(PickerOutcome::Picked(file)),
-            Err(e) => {
-                p.error = e;
-            }
+        if let Some(result) = try_accept(p) {
+            return Some(PickerOutcome::Picked(result));
         }
     }
     None
@@ -859,12 +1232,12 @@ mod tests {
 
     #[test]
     fn image_filter_skips_non_images() {
-        let f = FileFilter::images();
+        let f = PickerFilter::images();
         assert!(f.matches("photo.JPG"));
         assert!(f.matches("icon.png"));
         assert!(!f.matches("notes.txt"));
         assert!(!f.matches("archive.zip"));
-        let all = FileFilter::all();
+        let all = PickerFilter::all();
         assert!(all.matches("notes.txt"));
         assert!(all.matches("no_extension"));
     }
@@ -904,6 +1277,74 @@ mod tests {
         assert!(p.dir.ends_with("sub"));
         p.go_up();
         assert_eq!(p.dir, std::fs::canonicalize(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_file_accepts_new_name_and_confirms_overwrite() {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ton-save-test-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("old.txt"), b"x").unwrap();
+        let mut req = PickerRequest::open_file();
+        req.mode = PickerMode::SaveFile;
+        req.accept_label.clear();
+        req.start_dir = Some(dir.clone());
+        req.name = "new.txt".to_string();
+        let mut p = PickerDialog::for_request(req);
+        assert_eq!(p.mode, PickerMode::SaveFile);
+        assert_eq!(p.accept_label, "Save");
+        let res = try_accept(&mut p).expect("new file accepted");
+        assert_eq!(res.paths, vec![std::fs::canonicalize(&dir).unwrap().join("new.txt")]);
+
+        p.name_value = "old.txt".to_string();
+        p.overwrite_pending = None;
+        assert!(try_accept(&mut p).is_none());
+        assert!(p.error.contains("already exists"));
+        assert!(p.overwrite_pending.is_some());
+        let res = try_accept(&mut p).expect("second click replaces");
+        assert_eq!(res.paths, vec![std::fs::canonicalize(&dir).unwrap().join("old.txt")]);
+
+        p.name_value = "sub/".to_string();
+        assert!(try_accept(&mut p).is_none());
+        assert!(p.error.contains("Folder not found"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn portal_requests_map_modes_filters_and_choices() {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("ton-portal-test-{}-{}", std::process::id(), n));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("a.png"), b"x").unwrap();
+        std::fs::write(dir.join("b.txt"), b"x").unwrap();
+
+        let mut req = PickerRequest::open_file();
+        req.mode = PickerMode::OpenFolder;
+        req.accept_label.clear();
+        req.start_dir = Some(dir.clone());
+        req.title = "Pick Folder".into();
+        let mut p = PickerDialog::for_request(req.clone());
+        assert_eq!(p.title, "Pick Folder");
+        assert_eq!(p.accept_label, "Select");
+        assert_eq!(p.entries.len(), 1);
+        assert!(p.entries[0].is_dir);
+        let res = try_accept(&mut p).expect("current folder selectable");
+        assert_eq!(res.paths, vec![std::fs::canonicalize(&dir).unwrap()]);
+
+        req.mode = PickerMode::OpenFiles;
+        req.filters = vec![PickerFilter { label: "PNG".into(), rules: vec![FilterRule { kind: 0, pattern: "*.png".into() }] }];
+        req.choices = vec![PickerChoice { id: "mode".into(), label: "Mode".into(), options: vec![], initial: "true".into() }];
+        let mut p = PickerDialog::for_request(req);
+        assert_eq!(p.entries.len(), 2); // folder + a.png
+        p.multi_selected = vec![std::fs::canonicalize(dir.join("a.png")).unwrap()];
+        let res = try_accept(&mut p).unwrap();
+        assert_eq!(res.paths.len(), 1);
+        assert_eq!(res.choices, vec![("mode".to_string(), "true".to_string())]);
+        assert_eq!(PickerChoice { id: "x".into(), label: "X".into(), options: vec![("a".into(), "A".into()), ("b".into(), "B".into())], initial: "b".into() }.default_value(), "b");
+        assert_eq!(PickerChoice { id: "x".into(), label: "X".into(), options: vec![], initial: String::new() }.default_value(), "false");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -26,7 +26,7 @@ pub struct ImageSnap {
 }
 
 impl ImageSnap {
-    /// Снимок из кэша: без превью, но с готовым тоном.
+    /// Снимок из кэша: тон, превью и размытый фон готовы сразу, без декодирования обоев.
     fn from_cache(c: CacheEntry) -> Self {
         ImageSnap {
             path: PathBuf::from(&c.path),
@@ -34,8 +34,8 @@ impl ImageSnap {
             width: c.width,
             height: c.height,
             tone: c.tone,
-            thumb: None,
-            backdrop: None,
+            thumb: read_raw_cache("thumb"),
+            backdrop: read_raw_cache("backdrop"),
             key: c.key,
         }
     }
@@ -312,8 +312,56 @@ pub fn analyze_file(path: &Path, max_preview_w: u32) -> Result<ImageSnap, String
 
 /* ---------- Кэш ---------- */
 
+fn cache_dir() -> PathBuf {
+    dirs::cache_dir().unwrap_or_else(|| std::env::temp_dir()).join("ton")
+}
+
 fn cache_path() -> PathBuf {
-    dirs::cache_dir().unwrap_or_else(|| std::env::temp_dir()).join("ton").join("wallpaper.json")
+    cache_dir().join("wallpaper.json")
+}
+
+fn raw_cache_path(kind: &str) -> PathBuf {
+    cache_dir().join(format!("wallpaper-{}.rgba", kind))
+}
+
+/// Сохранить готовую текстуру (превью или размытый фон) в простом бинарном виде:
+/// ширина, высота (u32 LE) и пиксели RGBA. Читается за доли миллисекунды.
+fn write_raw_cache(kind: &str, img: &ColorImage) {
+    let path = raw_cache_path(kind);
+    let (w, h) = (img.width().max(1), img.height().max(1));
+    let mut bytes: Vec<u8> = Vec::with_capacity(8 + img.pixels.len() * 4);
+    bytes.extend_from_slice(&(w as u32).to_le_bytes());
+    bytes.extend_from_slice(&(h as u32).to_le_bytes());
+    for p in &img.pixels {
+        bytes.extend_from_slice(&[p.r(), p.g(), p.b(), p.a()]);
+    }
+    let tmp = path.with_extension(format!("rgba.{}.tmp", std::process::id()));
+    if fs::write(&tmp, &bytes).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+    }
+}
+
+fn read_raw_cache(kind: &str) -> Option<ColorImage> {
+    let bytes = fs::read(raw_cache_path(kind)).ok()?;
+    if bytes.len() < 8 {
+        return None;
+    }
+    let w = u32::from_le_bytes(bytes[0..4].try_into().ok()?) as usize;
+    let h = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    if w == 0 || h == 0 || w > 8192 || h > 8192 {
+        return None;
+    }
+    let raw = &bytes[8..];
+    if raw.len() != w * h * 4 {
+        return None;
+    }
+    // Пишем и читаем уже премноженные на альфу sRGBA-байты, поэтому здесь
+    // используем from_rgba_premultiplied, чтобы не терять полупрозрачные пиксели.
+    let pixels = raw
+        .chunks_exact(4)
+        .map(|p| eframe::egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3]))
+        .collect();
+    Some(ColorImage { size: [w, h], pixels })
 }
 
 fn save_cache(snap: &ImageSnap) {
@@ -329,8 +377,14 @@ fn save_cache(snap: &ImageSnap) {
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
     }
+    if let Some(img) = &snap.backdrop {
+        write_raw_cache("backdrop", img);
+    }
+    if let Some(img) = &snap.thumb {
+        write_raw_cache("thumb", img);
+    }
     if let Ok(text) = serde_json::to_string(&entry) {
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         if fs::write(&tmp, text).is_ok() {
             let _ = fs::rename(tmp, path);
         }
@@ -338,6 +392,8 @@ fn save_cache(snap: &ImageSnap) {
 }
 
 /// Мгновенный снимок из кэша, если обои с тех пор не менялись.
+/// Возвращает не только тон, но и сохранённые превью и размытый фон,
+/// чтобы окно с первого кадра рисовалось уже с правильным фоном.
 pub fn cached_snapshot() -> Option<ImageSnap> {
     let path = find_wallpaper_path()?;
     let key = file_key(&path);

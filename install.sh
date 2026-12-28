@@ -39,5 +39,10 @@ chmod 644 "$DESKTOP_DIR/ton.desktop"
 
 update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 gtk-update-icon-cache -q -t "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
+# Если Tone уже назначен окном выбора файла, перезапускаем его D-Bus-бэкенд,
+# чтобы он работал с только что установленным бинарником.
+if systemctl --user is-enabled ton-portal.service >/dev/null 2>&1; then
+  systemctl --user restart ton-portal.service >/dev/null 2>&1 || true
+fi
 echo "Готово: Tone добавлен в меню приложений, команда — ton."
 echo "Чтобы сделать Tone файловым менеджером и окном выбора файла по умолчанию: ./set-default.sh"

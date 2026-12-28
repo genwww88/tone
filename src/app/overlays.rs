@@ -64,7 +64,7 @@ impl TonApp {
         let screen = ctx.screen_rect();
         let mut dialog = self.dialog.take().unwrap();
         let mut action = Action::None;
-        let mut picked: Option<std::path::PathBuf> = None;
+        let mut picked: Option<crate::chooser::PickerResult> = None;
         let focus = self.dialog_focus;
         self.dialog_focus = false;
         let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -112,8 +112,8 @@ impl TonApp {
                     Dialog::Picker(p) => {
                         match super::picker::draw_picker(ui, &painter, t, screen, p, &self.places.clone(), enter, esc, clicked_out) {
                             Some(PickerOutcome::Cancel) => action = Action::Close,
-                            Some(PickerOutcome::Picked(path)) => {
-                                picked = Some(path);
+                            Some(PickerOutcome::Picked(result)) => {
+                                picked = Some(result);
                                 action = Action::Submit;
                             }
                             None => {}
@@ -138,9 +138,9 @@ impl TonApp {
             Action::Submit => {
                 match &dialog {
                     Dialog::Picker(_) => {
-                        if let Some(path) = picked {
+                        if let Some(result) = picked {
                             self.dialog = Some(dialog);
-                            self.finish_picker_pick(ctx, &path);
+                            self.finish_picker_pick(ctx, &result);
                         } else {
                             self.dialog = Some(dialog);
                         }

@@ -2,6 +2,7 @@
 // Одно нативное окно, прямой доступ к файловой системе, без WebView и сети.
 
 mod app;
+mod chooser;
 mod fs_ops;
 mod icons;
 mod mime;
@@ -31,7 +32,7 @@ fn main() {
         }
         return;
     }
-    let pick_only = args.iter().any(|a| a == "--pick-file" || a == "--portal-pick");
+    let pick_only = args.iter().any(|a| a == "--pick-file" || a == "--portal-pick" || a == "--pick-request");
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(if pick_only { "Open File" } else { "Tone" })

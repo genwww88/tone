@@ -1,6 +1,6 @@
 [package]
 name = "ton"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Тон — минималистичный файловый менеджер для Linux с палитрой из цвета обоев (Rust + egui/eframe)"
 license = "MIT"
