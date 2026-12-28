@@ -25,7 +25,7 @@
 
 ## Цвет и обои
 
-При запуске и затем каждые ~1,5 секунды приложение ищет файл текущих обоев и извлекает из него тон: оттенок для фона, акцент для папок и элементов управления. При смене обоев тема обновляется автоматически.
+При запуске приложение сразу проверяет обои и затем повторяет проверку каждые ~1,5 секунды: из картинки извлекается тон (оттенок для фона, акцент для папок и элементов управления). При смене обоев тема и фон обновляются автоматически.
 
 Поддерживаются: `TON_WALLPAPER`, Quickshell / illogical-impulse (`~/.config/illogical-impulse/config.json`, `~/.local/state/quickshell/user/generated/wallpaper/path.txt`), waypaper, hyprpaper (`hyprctl hyprpaper listactive`), KDE Plasma, `swaybg`/`swww`/`mpvpaper` в конфигах Hyprland, Sway, feh, Nitrogen, GNOME/Cinnamon/MATE (`gsettings`). Файлы без расширения (например, `~/Downloads/jpg`) поддерживаются; для JXL и видео используется `ffmpeg`.
 

@@ -703,12 +703,10 @@ pub fn spawn_wallpaper_worker(ctx: eframe::egui::Context, force_rx: Receiver<()>
     thread::spawn(move || {
         let mut last_key: Option<String> = None;
         let mut last_missing = false;
+        let mut forced = true;
         loop {
-            let forced = match force_rx.recv_timeout(Duration::from_millis(1400)) {
-                Ok(()) => true,
-                Err(RecvTimeoutError::Timeout) => false,
-                Err(RecvTimeoutError::Disconnected) => break,
-            };
+            // Первую проверку делаем сразу при запуске, не дожидаясь таймаута:
+            // иначе фон и палитра подстраиваются под обои только через ~1,5 с.
             match find_wallpaper_path() {
                 Some(path) => {
                     let key = file_key(&path);
@@ -736,6 +734,11 @@ pub fn spawn_wallpaper_worker(ctx: eframe::egui::Context, force_rx: Receiver<()>
                     }
                 }
             }
+            forced = match force_rx.recv_timeout(Duration::from_millis(1400)) {
+                Ok(()) => true,
+                Err(RecvTimeoutError::Timeout) => false,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
         }
     });
     rx
