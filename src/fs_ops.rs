@@ -481,56 +481,6 @@ pub fn open_with_system(path: &Path) -> Result<(), String> {
         .map_err(|e| format!("Cannot open: {}", e))
 }
 
-fn run_image_dialog() -> Result<Option<PathBuf>, String> {
-    let zenity = Command::new("zenity")
-        .args([
-            "--file-selection",
-            "--title=Choose an icon image",
-            "--file-filter=Images | *.png *.jpg *.jpeg *.webp *.ico *.bmp *.gif",
-            "--file-filter=All files | *",
-        ])
-        .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        .output();
-    match zenity {
-        Ok(out) => {
-            if !out.status.success() {
-                return Ok(None);
-            }
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) });
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.to_string()),
-    }
-    let kdialog = Command::new("kdialog")
-        .args(["--getopenfilename", ".", "Images (*.png *.jpg *.jpeg *.webp *.ico *.bmp *.gif)"])
-        .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        .output();
-    match kdialog {
-        Ok(out) => {
-            if !out.status.success() {
-                return Ok(None);
-            }
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) })
-        }
-        Err(_) => Err("zenity or kdialog is required to choose an icon".to_string()),
-    }
-}
-
-/// Диалог выбора картинки для иконки (в фоне).
-pub fn spawn_pick_icon(ctx: eframe::egui::Context) -> Receiver<Result<Option<PathBuf>, String>> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let res = run_image_dialog();
-        let _ = tx.send(res);
-        ctx.request_repaint();
-    });
-    rx
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,7 @@
 // Модальные слои: Properties (General / Permissions), Tone, диалоги ввода и уведомление.
 
 use super::paint::*;
+use super::picker::PickerOutcome;
 use super::{Dialog, DiskUsageDialog, Prompt, PromptKind, PropsDialog, PropsTab, TonApp};
 use crate::icons::{paint_icon, Icon};
 use crate::model::*;
@@ -63,6 +64,7 @@ impl TonApp {
         let screen = ctx.screen_rect();
         let mut dialog = self.dialog.take().unwrap();
         let mut action = Action::None;
+        let mut picked: Option<std::path::PathBuf> = None;
         let focus = self.dialog_focus;
         self.dialog_focus = false;
         let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
@@ -87,7 +89,7 @@ impl TonApp {
                     Dialog::Properties(p) => {
                         let custom_icon = self.custom_icon_tex_public(&p.data.path);
                         let has_custom = self.has_custom_icon_public(&p.data.path);
-                        let icon_busy = self.icon_choice_pending();
+                        let icon_busy = false;
                         if let Some(a) = draw_properties(ui, &painter, t, screen, p, esc, clicked_out, custom_icon.as_ref(), icon_busy, has_custom) {
                             action = a;
                         }
@@ -107,21 +109,48 @@ impl TonApp {
                             action = a;
                         }
                     }
+                    Dialog::Picker(p) => {
+                        match super::picker::draw_picker(ui, &painter, t, screen, p, &self.places.clone(), enter, esc, clicked_out) {
+                            Some(PickerOutcome::Cancel) => action = Action::Close,
+                            Some(PickerOutcome::Picked(path)) => {
+                                picked = Some(path);
+                                action = Action::Submit;
+                            }
+                            None => {}
+                        }
+                    }
                 }
             });
 
         let is_prompt = matches!(dialog, Dialog::Prompt(_));
         match action {
             Action::Close => {
-                self.props_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.disk_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.dialog = None;
-                self.dialog_focus = false;
+                if matches!(dialog, Dialog::Picker(_)) {
+                    self.dialog = Some(dialog);
+                    self.cancel_picker();
+                } else {
+                    self.props_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.disk_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.dialog = None;
+                    self.dialog_focus = false;
+                }
             }
             Action::Submit => {
-                self.dialog = Some(dialog);
-                if is_prompt {
-                    self.submit_prompt(ctx);
+                match &dialog {
+                    Dialog::Picker(_) => {
+                        if let Some(path) = picked {
+                            self.dialog = Some(dialog);
+                            self.finish_picker_pick(ctx, &path);
+                        } else {
+                            self.dialog = Some(dialog);
+                        }
+                    }
+                    _ => {
+                        self.dialog = Some(dialog);
+                        if is_prompt {
+                            self.submit_prompt(ctx);
+                        }
+                    }
                 }
             }
             Action::ApplyPerm => {
@@ -145,9 +174,11 @@ impl TonApp {
                     Dialog::Properties(p) => Some(p.data.path.clone()),
                     _ => None,
                 };
-                self.dialog = Some(dialog);
+                self.dialog = None;
                 if let Some(target) = target {
-                    self.pick_icon_public(ctx, &target);
+                    self.open_icon_picker(&target);
+                } else {
+                    self.dialog = Some(dialog);
                 }
             }
             Action::ResetIcon => {

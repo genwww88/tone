@@ -3,6 +3,7 @@
 
 mod overlays;
 mod paint;
+mod picker;
 mod places;
 mod table;
 
@@ -94,6 +95,7 @@ pub enum Dialog {
     Tone,
     DiskUsage(DiskUsageDialog),
     Settings,
+    Picker(picker::PickerDialog),
 }
 
 #[derive(Clone)]
@@ -156,8 +158,6 @@ pub struct TonApp {
     busy: Option<String>,
 
     // Свои иконки
-    icon_picker: Option<Receiver<Result<Option<PathBuf>, String>>>,
-    icon_target: Option<PathBuf>,
     custom_icons: HashMap<PathBuf, PathBuf>,
     icon_textures: HashMap<PathBuf, TextureHandle>,
 
@@ -241,8 +241,6 @@ impl TonApp {
             mime_pending: HashSet::new(),
             fs_rx: None,
             busy: None,
-            icon_picker: None,
-            icon_target: None,
             custom_icons,
             icon_textures,
             wallpaper_force_tx: force_tx,
@@ -763,50 +761,76 @@ impl TonApp {
         self.custom_icons.get(path).and_then(|icon| self.icon_textures.get(icon)).cloned()
     }
 
-    fn icon_error_for(&mut self, target: &Path, message: &str) {
-        let mut shown = false;
-        if let Some(Dialog::Properties(p)) = &mut self.dialog {
-            if p.data.path == target {
-                p.icon_error = message.to_string();
-                shown = true;
-            }
-        }
-        if !shown && !message.is_empty() {
-            self.toast(message, true);
-        }
-    }
-
-    fn apply_icon_file(&mut self, ctx: &Context, target: &Path, icon_file: &Path) {
+    fn apply_icon_file(&mut self, ctx: &Context, target: &Path, icon_file: &Path) -> bool {
         if !self.icon_textures.contains_key(icon_file) {
             match decode_icon(ctx, icon_file) {
                 Some(tex) => {
                     self.icon_textures.insert(icon_file.to_path_buf(), tex);
                 }
-                None => {
-                    self.icon_error_for(target, "Cannot read this image as an icon");
-                    return;
-                }
+                None => return false,
             }
         }
         self.custom_icons.insert(target.to_path_buf(), icon_file.to_path_buf());
         save_custom_icons(&self.custom_icons);
-        self.icon_error_for(target, "");
+        true
     }
 
-    fn pick_icon_for(&mut self, ctx: &Context, target: &Path) {
-        if self.icon_picker.is_some() {
-            return;
+    fn reopen_properties_for(&mut self, target: &Path) -> bool {
+        if let Ok(item) = fs_ops::item_from_path(target) {
+            self.open_properties(&item);
+            true
+        } else {
+            self.dialog = None;
+            self.toast("This item no longer exists", true);
+            false
         }
-        self.icon_error_for(target, "");
-        self.icon_target = Some(target.to_path_buf());
-        self.icon_picker = Some(fs_ops::spawn_pick_icon(ctx.clone()));
+    }
+
+    pub(super) fn open_icon_picker(&mut self, target: &Path) {
+        let start = if self.current.is_dir() { self.current.clone() } else { self.home.clone() };
+        self.dialog = Some(Dialog::Picker(picker::PickerDialog::for_icon(start, target.to_path_buf())));
+        self.dialog_focus = false;
+    }
+
+    fn picker_target(&self) -> Option<PathBuf> {
+        match &self.dialog {
+            Some(Dialog::Picker(p)) => Some(p.target().to_path_buf()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn cancel_picker(&mut self) {
+        let target = self.picker_target();
+        self.props_gen.fetch_add(1, Ordering::Relaxed);
+        self.dialog = None;
+        if let Some(t) = target {
+            self.reopen_properties_for(&t);
+        }
+    }
+
+    pub(super) fn finish_picker_pick(&mut self, ctx: &Context, picked: &Path) {
+        let target = self.picker_target();
+        self.props_gen.fetch_add(1, Ordering::Relaxed);
+        self.dialog = None;
+        if let Some(t) = target {
+            let ok = self.apply_icon_file(ctx, &t, picked);
+            if self.reopen_properties_for(&t) && !ok {
+                if let Some(Dialog::Properties(p)) = &mut self.dialog {
+                    p.icon_error = "Cannot read this image as an icon".to_string();
+                }
+            }
+        }
     }
 
     fn reset_icon_for(&mut self, target: &Path) {
         if self.custom_icons.remove(target).is_some() {
             save_custom_icons(&self.custom_icons);
         }
-        self.icon_error_for(target, "");
+        if let Some(Dialog::Properties(p)) = &mut self.dialog {
+            if p.data.path == target {
+                p.icon_error.clear();
+            }
+        }
     }
 
     pub(super) fn open_disk_usage_dialog(&mut self, path: &Path, title: &str) {
@@ -1325,26 +1349,6 @@ impl TonApp {
             }
         }
 
-        // --- Выбор своей иконки ---
-        let icon_res: Option<Result<Option<PathBuf>, String>> = match &self.icon_picker {
-            Some(rx) => match rx.try_recv() {
-                Ok(r) => Some(r),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err("Icon picker closed unexpectedly".to_string())),
-            },
-            None => None,
-        };
-        if let Some(res) = icon_res {
-            self.icon_picker = None;
-            let target = self.icon_target.take();
-            match (res, target) {
-                (Ok(Some(icon)), Some(target)) => self.apply_icon_file(ctx, &target, &icon),
-                (Err(e), Some(target)) => self.icon_error_for(&target, &e),
-                (Err(e), None) => self.toast(e, true),
-                _ => {}
-            }
-        }
-
         if let Some(t) = &self.toast {
             if t.born.elapsed().as_secs_f32() > 3.0 {
                 self.toast = None;
@@ -1422,14 +1426,8 @@ impl TonApp {
     pub(super) fn custom_icon_tex_public(&self, path: &Path) -> Option<TextureHandle> {
         self.custom_icon_tex(path)
     }
-    pub(super) fn pick_icon_public(&mut self, ctx: &Context, target: &Path) {
-        self.pick_icon_for(ctx, target);
-    }
     pub(super) fn reset_icon_public(&mut self, target: &Path) {
         self.reset_icon_for(target);
-    }
-    pub(super) fn icon_choice_pending(&self) -> bool {
-        self.icon_picker.is_some()
     }
     pub(super) fn has_custom_icon_public(&self, target: &Path) -> bool {
         self.custom_icons.contains_key(target)
